@@ -4,6 +4,7 @@ import socket
 import secrets
 import hmac
 import hashlib
+import time
 
 from scapy.all import rdpcap, IP, IPv6, TCP
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -365,11 +366,18 @@ def main():
                 while True:
                     start = time.perf_counter()
 
-                    sock.send(quic_packet)
-                    sent += 1
+                    try:
+                        sock.send(quic_packet)
+                    except ConnectionRefusedError:
+                        print(
+                            "Warning: ICMP port unreachable received "
+                            "(no listener on destination). Continuing..."
+                        )
+                    else:
+                        sent += 1
 
-                    if sent % max(int(args.rate), 1) == 0:
-                        print(f"Sent {sent} packets so far...")
+                        if sent % max(int(args.rate), 1) == 0:
+                            print(f"Sent {sent} packets so far...")
 
                     elapsed = time.perf_counter() - start
                     sleep_time = interval - elapsed
