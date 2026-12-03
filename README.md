@@ -211,6 +211,33 @@ Example raw-server output:
 
 The PCAP must contain a complete TLS ClientHello over TCP. Use a TLS 1.3 ClientHello offering TLS 1.3 cipher suites (`0x1301`, `0x1302`, `0x1303`). The TLS record header is removed; only the handshake message is placed in CRYPTO frames.
 
+### 5.3 Multiple PCAPs with rate control
+
+`--client-hello-pcaps` sends several ClientHellos, each at its own rate. This is **basic sending only**: every send is one CRYPTO frame in one Initial packet in one datagram padded to 1200 bytes. All scenario flags (layout, gaps, Retry/HRR, malformed) are ignored.
+
+- `--rates` values map to the PCAPs in order. Write them without spaces (`100,90,80`) or quote them.
+- With `--isLoop True`, each rate is sends per second for that PCAP. Press Ctrl+C to stop. A per-PCAP count is printed at the end.
+- Without loop mode, each rate is the number of sends for that PCAP. The PCAPs take turns (round-robin).
+- `--randomSessions True` uses a new random source port and new connection IDs for every send.
+- `--randomSessions False` (default) sends everything from one source port with the same connection IDs.
+
+```bash
+# Continuous: FP_1 at 100/s, FP_2 at 90/s ... FP_5 at 60/s, each send a new session
+python3 quic_protocol_client.py --ip 40.1.1.10 --port 4433 \
+  --client-hello-pcaps FP_1.pcap,FP_2.pcap,FP_3.pcap,FP_4.pcap,FP_5.pcap \
+  --rates 100,90,80,70,60 --isLoop True --randomSessions True
+
+# Fixed count: FP_1 x10, FP_2 x5, FP_3 x2, all over a single session, saved to a PCAP
+python3 quic_protocol_client.py --ip 40.1.1.10 --port 4433 \
+  --client-hello-pcaps FP_1.pcap,FP_2.pcap,FP_3.pcap --rates 10,5,2 --pcap-out out.pcap
+
+# Same rate (50/s) for all PCAPs
+python3 quic_protocol_client.py --ip 40.1.1.10 --port 4433 \
+  --client-hello-pcaps FP_1.pcap,FP_2.pcap --rates 50 --isLoop True
+```
+
+Note: with `--pcap-out` in loop mode, all datagrams are kept in memory until Ctrl+C. Avoid it for long runs at high rates.
+
 ---
 
 ## 6. Test Scenarios

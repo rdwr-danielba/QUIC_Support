@@ -24,13 +24,46 @@ HRR_RANDOM = bytes.fromhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e
 
 # =========================================================================== aioquic
 async def run_aioquic(ip, port, certificate, private_key, retry):
-    from aioquic.asyncio import serve
-    from aioquic.h3.connection import H3_ALPN
+    from aioquic.asyncio import serve, QuicConnectionProtocol
+    from aioquic.h3.connection import H3_ALPN, H3Connection
+    from aioquic.h3.events import HeadersReceived
     from aioquic.quic.configuration import QuicConfiguration
+    from aioquic.quic.events import ProtocolNegotiated
+
+    class Http3ServerProtocol(QuicConnectionProtocol):
+        """Minimal HTTP/3 handler: answers every request with 200 OK."""
+
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self._http = None
+
+        def quic_event_received(self, event):
+            if isinstance(event, ProtocolNegotiated) and event.alpn_protocol in H3_ALPN:
+                self._http = H3Connection(self._quic)
+            if self._http is None:
+                return
+            for h3_event in self._http.handle_event(event):
+                if isinstance(h3_event, HeadersReceived):
+                    self._respond(h3_event)
+
+        def _respond(self, event):
+            hdrs = {k.decode(): v.decode() for k, v in event.headers}
+            method, path = hdrs.get(":method", "?"), hdrs.get(":path", "/")
+            print(f"HTTP/3 {method} {hdrs.get(':authority', '')}{path} (stream {event.stream_id})")
+            body = f"Hello from QUIC test server\nmethod={method} path={path}\n".encode()
+            self._http.send_headers(event.stream_id, [
+                (b":status", b"200"),
+                (b"server", b"quic-test-server"),
+                (b"content-type", b"text/plain"),
+                (b"content-length", str(len(body)).encode()),
+            ])
+            self._http.send_data(event.stream_id, b"" if method == "HEAD" else body, end_stream=True)
+            self.transmit()
 
     configuration = QuicConfiguration(is_client=False, alpn_protocols=H3_ALPN)
     configuration.load_cert_chain(certfile=certificate, keyfile=private_key)
-    await serve(ip, port, configuration=configuration, retry=retry)
+    await serve(ip, port, configuration=configuration, retry=retry,
+                create_protocol=Http3ServerProtocol)
     print(f"QUIC (aioquic) server listening on {ip}:{port}/UDP retry={retry}")
     await asyncio.Future()
 

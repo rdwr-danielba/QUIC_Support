@@ -377,7 +377,16 @@ def build_args():
                                             "using configurable test scenarios")
     p.add_argument("--ip", required=True, help="Destination IP")
     p.add_argument("--port", type=int, default=443, help="Destination UDP port")
-    p.add_argument("--client-hello", required=True, help="Source TLS PCAP (ClientHello1)")
+    p.add_argument("--client-hello", help="Source TLS PCAP (ClientHello1)")
+    p.add_argument("--client-hello-pcaps",
+                   help="Comma-separated PCAPs, each with a ClientHello. Basic sending only: "
+                        "single CRYPTO frame, single packet, single padded datagram")
+    p.add_argument("--rates",
+                   help="Comma-separated rates matching --client-hello-pcaps "
+                        "(loop: runs/sec each, no loop: run count each). One value = same for all")
+    p.add_argument("--randomSessions", type=lambda v: v.lower() in ("true", "1", "yes"), default=False,
+                   help="Multi-PCAP mode: True = every send is a new session (random src port + new CIDs); "
+                        "False = all sends share one session (same src port + same CIDs)")
     p.add_argument("--seed", type=int, default=None, help="Random seed for shuffle")
 
     g = p.add_argument_group("layout")
@@ -478,9 +487,124 @@ def run_once(args, sock, client_hello, ch2, rng, pcap_list):
         send_events(sock, events, pcap_list, dst)
 
 
+def parse_multi_sources(args):
+    paths = [s.strip() for s in args.client_hello_pcaps.split(",") if s.strip()]
+    if not paths:
+        raise ValueError("--client-hello-pcaps is empty")
+    rates = [float(r) for r in (args.rates or str(args.rate)).split(",") if r.strip()]
+    if len(rates) == 1:
+        rates *= len(paths)
+    if len(rates) != len(paths):
+        raise ValueError(f"--rates has {len(rates)} values but {len(paths)} PCAPs were given")
+    if any(r <= 0 for r in rates):
+        raise ValueError("All --rates values must be > 0")
+    sources = []
+    for path, rate in zip(paths, rates):
+        print(f"Extracting ClientHello from {path}")
+        sources.append({"name": path, "ch": extract_client_hello(path), "rate": rate, "runs": 0})
+    return sources
+
+
+def open_random_port_socket(dst, rng):
+    """UDP socket bound to a random source port (retries if port is busy)."""
+    for _ in range(50):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.bind(("", rng.randint(1024, 65535)))
+            s.connect(dst)
+            return s
+        except OSError:
+            s.close()
+    raise RuntimeError("Could not bind a random source port")
+
+
+def send_basic(sock, src, pcap_list, dst, ctx=None, rng=None):
+    """Single CRYPTO frame, single Initial packet, single padded datagram.
+
+    sock=None -> new session: random src port + new CIDs.
+    ctx given -> shared session context (same CIDs, increasing PN).
+    """
+    own_sock = sock is None
+    if own_sock:
+        sock = open_random_port_socket(dst, rng or random)
+    if ctx is None:
+        ctx = InitialContext(label=src["name"])
+    d = ctx.build_datagrams([[frame_crypto(0, src["ch"])]], 1, pad=True)[0]
+    try:
+        sock.send(d)
+    except ConnectionRefusedError:
+        pass
+    sport = sock.getsockname()[1]
+    if own_sock:
+        sock.close()
+    if pcap_list is not None:
+        pcap_list.append(IP(src="10.0.0.1", dst=dst[0]) / UDP(sport=sport, dport=dst[1]) / Raw(d))
+    src["runs"] += 1
+
+
+def run_multi(args, sock, sources, pcap_list, rng=None):
+    dst = (args.ip, args.port)
+    if args.randomSessions:
+        print("Sessions: random (new src port + CIDs per send)")
+        send_sock, shared_ctx = None, None
+    else:
+        send_sock, shared_ctx = sock, InitialContext(label="shared")
+        print(f"Sessions: single (src port {sock.getsockname()[1]})")
+        shared_ctx.describe()
+
+    def send(s):
+        send_basic(send_sock, s, pcap_list, dst, shared_ctx, rng)
+    if args.isLoop:
+        now = time.perf_counter()
+        for s in sources:
+            s["interval"] = 1.0 / s["rate"]
+            s["next"] = now
+        print("Sending (Ctrl+C to stop): " +
+              ", ".join(f"{s['name']}@{s['rate']}/s" for s in sources))
+        try:
+            while True:
+                s = min(sources, key=lambda x: x["next"])
+                wait = s["next"] - time.perf_counter()
+                if wait > 0:
+                    time.sleep(wait)
+                send(s)
+                s["next"] += s["interval"]
+                # avoid burst catch-up if we fell far behind
+                if time.perf_counter() - s["next"] > 1.0:
+                    s["next"] = time.perf_counter()
+        except KeyboardInterrupt:
+            print("\nStopped.")
+    else:
+        remaining = {id(s): max(int(s["rate"]), 1) for s in sources}
+        while any(remaining.values()):
+            for s in sources:
+                if remaining[id(s)]:
+                    send(s)
+                    remaining[id(s)] -= 1
+    for s in sources:
+        print(f"  {s['name']}: {s['runs']} sent")
+    print("QUIC Initial transmission completed.")
+
+
 def main():
     args = build_args()
     rng = random.Random(args.seed)
+
+    if args.client_hello_pcaps:
+        sources = parse_multi_sources(args)
+        pcap_list = [] if args.pcap_out else None
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect((args.ip, args.port))
+            run_multi(args, sock, sources, pcap_list, rng)
+        finally:
+            sock.close()
+            if pcap_list:
+                wrpcap(args.pcap_out, pcap_list)
+                print(f"Wrote {len(pcap_list)} datagrams to {args.pcap_out}")
+        return
+    if not args.client_hello:
+        raise SystemExit("Either --client-hello or --client-hello-pcaps is required")
 
     print(f"Extracting ClientHello from {args.client_hello}")
     client_hello = extract_client_hello(args.client_hello)
